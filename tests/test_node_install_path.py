@@ -953,6 +953,39 @@ class HarnessContractTests(unittest.TestCase):
         self.assertTrue(result["msi_applied"], result.get("attack_detail"))
 
 
+def _protect_user_node_install_path_key_source() -> str:
+    text = INSTALL_SCRIPT.read_text(encoding="utf-8")
+    start = text.index("function Protect-UserNodeInstallPathKey {")
+    end = text.index("\nfunction Get-InstallRecoveryPath {", start)
+    return text[start:end]
+
+
+class InstallScriptSourceTests(unittest.TestCase):
+    """Windows-only registry races are not exercised on this Linux harness."""
+
+    def test_subkeys_refuse_instead_of_in_place_acl_rewrite(self) -> None:
+        body = _protect_user_node_install_path_key_source()
+        windows_branch = body.split("if ($OnWindows)", 1)[1].split("\n    }\n\n    if (-not (Test-Path", 1)[0]
+        self.assertIn(
+            'throw "HKCU\\$relative has subkeys, so it cannot be replaced without deleting them."',
+            windows_branch,
+        )
+        self.assertNotIn("$hasSubKeys", windows_branch)
+        self.assertNotIn("Set-Acl -Path $keyPath -AclObject $acl", windows_branch)
+        self.assertNotIn("Remove-ItemProperty", windows_branch)
+
+    def test_create_retries_until_reg_created_new_key(self) -> None:
+        body = _protect_user_node_install_path_key_source()
+        self.assertIn("$disposition = [RegistryIntegrityLabel]::CreateWithLabel(", body)
+        self.assertIn("if ($disposition -eq 1)", body)
+        self.assertIn("$hive.DeleteSubKey($relative, $true)", body)
+        self.assertIn(
+            'throw "HKCU\\$relative could not be created under an admin-only DACL."',
+            body,
+        )
+        self.assertIn("public static int CreateWithLabel(string subKey, string sddl)", INSTALL_SCRIPT.read_text(encoding="utf-8"))
+
+
 class InstallScriptTests(unittest.TestCase):
     def assert_official_machine_node(self, result: dict) -> None:
         self.assertTrue(result.get("msi_applied"), "nodejs-lts MSI did not run")

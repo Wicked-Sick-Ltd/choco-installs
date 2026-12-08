@@ -382,7 +382,9 @@ public static class RegistryIntegrityLabel
     }
 
     // The label is part of the create, so the new key is never opened while it has no label.
-    public static void CreateWithLabel(string subKey, string sddl)
+    // Returns REG_CREATED_NEW_KEY (1) or REG_OPENED_EXISTING_KEY (2). The security
+    // descriptor is applied only when a new key is created.
+    public static int CreateWithLabel(string subKey, string sddl)
     {
         IntPtr descriptor;
         if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, out descriptor, IntPtr.Zero))
@@ -402,6 +404,7 @@ public static class RegistryIntegrityLabel
                 int status = RegCreateKeyEx(new IntPtr(HKEY_CURRENT_USER), subKey, 0, null, 0, 0xF003F, buffer, out handle, out disposition);
                 if (status != 0) throw new Win32Exception(status);
                 RegCloseKey(handle);
+                return disposition;
             }
             finally { Marshal.FreeHGlobal(buffer); }
         }
@@ -702,22 +705,21 @@ function Protect-UserNodeInstallPathKey {
 
     if ($OnWindows) {
         $hive = [Microsoft.Win32.Registry]::CurrentUser
+        $preserved = New-Object System.Collections.Generic.List[object]
         if ([RegistryIntegrityLabel]::IsSymbolicLink($relative)) {
             [RegistryIntegrityLabel]::DeleteSymbolicLink($relative)
-            [RegistryIntegrityLabel]::CreateWithLabel($relative, 'D:P(A;;KA;;;SY)(A;;KA;;;BA)')
-            Set-UserKeyIntegrityLabel -SubKey $relative -Label 'S:(ML;;NW;;;HI)'
             Write-Warning "Replaced the registry link at HKCU\$relative so a user-controlled InstallPath cannot redirect nodejs-lts."
             Write-Log "Replaced registry link: HKCU\$relative"
-            return
         }
-
-        $preserved = New-Object System.Collections.Generic.List[object]
-        $hasSubKeys = $false
-        $existing = $hive.OpenSubKey($relative)
-        if ($null -ne $existing) {
-            try {
-                $hasSubKeys = $existing.GetSubKeyNames().Length -gt 0
-                if (-not $hasSubKeys) {
+        else {
+            $existing = $hive.OpenSubKey($relative)
+            if ($null -ne $existing) {
+                try {
+                    # An in-place ACL rewrite leaves earlier KEY_SET_VALUE handles
+                    # valid, so refuse when the key cannot be deleted and replaced.
+                    if ($existing.GetSubKeyNames().Length -gt 0) {
+                        throw "HKCU\$relative has subkeys, so it cannot be replaced without deleting them."
+                    }
                     foreach ($name in $existing.GetValueNames()) {
                         if ($name -ieq 'InstallPath') {
                             continue
@@ -729,40 +731,31 @@ function Protect-UserNodeInstallPathKey {
                             }) | Out-Null
                     }
                 }
-            }
-            finally {
-                $existing.Close()
-            }
-
-            if ($hasSubKeys) {
-                $acl = Get-Acl -Path $keyPath
-                $adminsSid = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
-                $systemSid = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
-                $acl.SetOwner($adminsSid)
-                $acl.SetAccessRuleProtection($true, $false)
-                foreach ($existingRule in @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) {
-                    $null = $acl.RemoveAccessRule($existingRule)
+                finally {
+                    $existing.Close()
                 }
-                foreach ($sid in @($systemSid, $adminsSid)) {
-                    $rule = New-Object System.Security.AccessControl.RegistryAccessRule(
-                        $sid,
-                        [System.Security.AccessControl.RegistryRights]::FullControl,
-                        [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit',
-                        [System.Security.AccessControl.PropagationFlags]::None,
-                        [System.Security.AccessControl.AccessControlType]::Allow)
-                    $acl.AddAccessRule($rule)
-                }
-                Set-Acl -Path $keyPath -AclObject $acl
-                Set-UserKeyIntegrityLabel -SubKey $relative -Label 'S:(ML;;NW;;;HI)'
-                Remove-ItemProperty -Path $keyPath -Name 'InstallPath' -ErrorAction SilentlyContinue
-                return
-            }
 
-            # Deleting and recreating invalidates any handle opened by the user beforehand.
-            $hive.DeleteSubKey($relative, $true)
+                # Deleting and recreating invalidates any handle opened by the user beforehand.
+                $hive.DeleteSubKey($relative, $true)
+            }
         }
 
-        [RegistryIntegrityLabel]::CreateWithLabel($relative, 'D:P(A;;KA;;;SY)(A;;KA;;;BA)')
+        # RegCreateKeyEx applies the security descriptor only when it creates the
+        # key. HKCU\SOFTWARE stays writable, so a raced recreate can keep the
+        # user's DACL and InstallPath. Retry until the create makes a new key.
+        $createdNew = $false
+        for ($attempt = 0; $attempt -lt 8; $attempt++) {
+            $disposition = [RegistryIntegrityLabel]::CreateWithLabel($relative, 'D:P(A;;KA;;;SY)(A;;KA;;;BA)')
+            if ($disposition -eq 1) {
+                $createdNew = $true
+                break
+            }
+            $hive.DeleteSubKey($relative, $true)
+        }
+        if (-not $createdNew) {
+            throw "HKCU\$relative could not be created under an admin-only DACL."
+        }
+
         $created = $hive.OpenSubKey($relative, $true)
         if ($null -eq $created) {
             throw "HKCU\$relative could not be reopened after it was created."
