@@ -288,8 +288,10 @@ $OnWindows = [System.Environment]::OSVersion.Platform -eq [System.PlatformID]::W
 if ($OnWindows) {
     Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Text;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
@@ -310,13 +312,19 @@ public static class RegistryIntegrityLabel
 
     const int HKEY_CURRENT_USER = unchecked((int)0x80000001);
     const int KEY_QUERY_VALUE = 0x0001;
+    const int KEY_ENUMERATE_SUB_KEYS = 0x0008;
     const int DELETE = 0x00010000;
     const int REG_OPTION_OPEN_LINK = 0x0008;
     const int REG_LINK = 6;
+    const int ERROR_FILE_NOT_FOUND = 2;
+    const int ERROR_NO_MORE_ITEMS = 259;
 
     // Opening a registry link without this option follows it and would delete the target.
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
     static extern int RegOpenKeyEx(IntPtr key, string subKey, int options, int desired, out IntPtr result);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    static extern int RegEnumKeyEx(IntPtr key, int index, StringBuilder name, ref int nameLength, IntPtr reserved, IntPtr className, IntPtr classLength, IntPtr lastWriteTime);
 
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
     static extern int RegQueryValueEx(IntPtr key, string name, IntPtr reserved, out int type, IntPtr data, ref int length);
@@ -351,6 +359,15 @@ public static class RegistryIntegrityLabel
         finally { LocalFree(descriptor); }
     }
 
+    static bool IsHandleSymbolicLink(IntPtr handle)
+    {
+        int type = 0;
+        int length = 0;
+        // A null buffer returns ERROR_MORE_DATA (234) when the value exists, with the type filled in.
+        int status = RegQueryValueEx(handle, "SymbolicLinkValue", IntPtr.Zero, out type, IntPtr.Zero, ref length);
+        return (status == 0 || status == 234) && type == REG_LINK;
+    }
+
     public static bool IsSymbolicLink(string subKey)
     {
         IntPtr handle;
@@ -358,11 +375,7 @@ public static class RegistryIntegrityLabel
         if (status != 0) return false;
         try
         {
-            int type = 0;
-            int length = 0;
-            // A null buffer returns ERROR_MORE_DATA (234) when the value exists, with the type filled in.
-            status = RegQueryValueEx(handle, "SymbolicLinkValue", IntPtr.Zero, out type, IntPtr.Zero, ref length);
-            return (status == 0 || status == 234) && type == REG_LINK;
+            return IsHandleSymbolicLink(handle);
         }
         finally { RegCloseKey(handle); }
     }
@@ -379,6 +392,74 @@ public static class RegistryIntegrityLabel
             if (status != 0) throw new Win32Exception("Deleting the registry link failed with status 0x" + status.ToString("X8"));
         }
         finally { RegCloseKey(handle); }
+    }
+
+    // Recursively deletes a subtree without ever following registry symbolic links.
+    // Every key and child is opened relative to its parent handle with REG_OPTION_OPEN_LINK,
+    // and links are deleted directly via NtDeleteKey without descending into targets.
+    public static void DeleteTreeNoFollow(string subKey)
+    {
+        IntPtr handle;
+        int status = RegOpenKeyEx(
+            new IntPtr(HKEY_CURRENT_USER),
+            subKey,
+            REG_OPTION_OPEN_LINK,
+            KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS | DELETE,
+            out handle);
+        if (status == ERROR_FILE_NOT_FOUND) return;
+        if (status != 0) throw new Win32Exception(status);
+        try
+        {
+            DeleteHandleNoFollow(handle, 0);
+        }
+        finally { RegCloseKey(handle); }
+    }
+
+    static void DeleteHandleNoFollow(IntPtr handle, int depth)
+    {
+        if (depth > 64)
+            throw new InvalidOperationException("Registry subtree depth exceeded while deleting HKCU key.");
+
+        if (IsHandleSymbolicLink(handle))
+        {
+            int linkStatus = NtDeleteKey(handle);
+            if (linkStatus != 0)
+                throw new Win32Exception("Deleting the registry link failed with status 0x" + linkStatus.ToString("X8"));
+            return;
+        }
+
+        List<string> children = new List<string>();
+        for (int index = 0; ; index++)
+        {
+            StringBuilder name = new StringBuilder(260);
+            int nameLength = name.Capacity;
+            int enumStatus = RegEnumKeyEx(handle, index, name, ref nameLength, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+            if (enumStatus == ERROR_NO_MORE_ITEMS) break;
+            if (enumStatus != 0) throw new Win32Exception(enumStatus);
+            children.Add(name.ToString());
+        }
+
+        foreach (string childName in children)
+        {
+            IntPtr childHandle;
+            int openStatus = RegOpenKeyEx(
+                handle,
+                childName,
+                REG_OPTION_OPEN_LINK,
+                KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS | DELETE,
+                out childHandle);
+            if (openStatus == ERROR_FILE_NOT_FOUND) continue;
+            if (openStatus != 0) throw new Win32Exception(openStatus);
+            try
+            {
+                DeleteHandleNoFollow(childHandle, depth + 1);
+            }
+            finally { RegCloseKey(childHandle); }
+        }
+
+        int deleteStatus = NtDeleteKey(handle);
+        if (deleteStatus != 0)
+            throw new Win32Exception("Deleting the registry key failed with status 0x" + deleteStatus.ToString("X8"));
     }
 
     // The label is part of the create, so the new key is never opened while it has no label.
@@ -699,8 +780,14 @@ function Read-RegistrySubTree {
         [Parameter(Mandatory = $true)]
         [string]$RelativePath,
 
-        [switch]$SkipInstallPath
+        [switch]$SkipInstallPath,
+
+        [int]$Depth = 0
     )
+
+    if ($Depth -gt 32) {
+        throw "HKCU\$RelativePath exceeds the maximum safe subtree depth."
+    }
 
     if ([RegistryIntegrityLabel]::IsSymbolicLink($RelativePath)) {
         throw "HKCU\$RelativePath is a registry symbolic link and cannot be safely preserved."
@@ -727,7 +814,7 @@ function Read-RegistrySubTree {
         }
         foreach ($childName in $key.GetSubKeyNames()) {
             $childRelative = "$RelativePath\$childName"
-            $childSnapshot = Read-RegistrySubTree -RelativePath $childRelative
+            $childSnapshot = Read-RegistrySubTree -RelativePath $childRelative -Depth ($Depth + 1)
             if ($null -ne $childSnapshot) {
                 $subKeys.Add([pscustomobject]@{
                         Name     = $childName
@@ -801,8 +888,9 @@ function Protect-UserNodeInstallPathKey {
 
         $snapshot = Read-RegistrySubTree -RelativePath $relative -SkipInstallPath
         if ($null -ne $snapshot) {
-            # Deleting the full tree invalidates any handle opened beforehand on Node.js or its subkeys.
-            $hive.DeleteSubKeyTree($relative, $true)
+            # Deleting the full tree via link-aware handles invalidates any handle opened
+            # beforehand on Node.js or its subkeys without ever following a planted symlink.
+            [RegistryIntegrityLabel]::DeleteTreeNoFollow($relative)
         }
 
         [RegistryIntegrityLabel]::CreateWithLabel($relative, 'D:P(A;;KA;;;SY)(A;;KA;;;BA)')
