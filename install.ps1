@@ -694,12 +694,96 @@ function Protect-UserCommandProcessorKey {
     Set-CommandProcessorDaclMarker -Relative $relative
 }
 
+function Read-RegistrySubTree {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RelativePath,
+
+        [switch]$SkipInstallPath
+    )
+
+    if ([RegistryIntegrityLabel]::IsSymbolicLink($RelativePath)) {
+        throw "HKCU\$RelativePath is a registry symbolic link and cannot be safely preserved."
+    }
+
+    $hive = [Microsoft.Win32.Registry]::CurrentUser
+    $key = $hive.OpenSubKey($RelativePath)
+    if ($null -eq $key) {
+        return $null
+    }
+
+    $values = New-Object System.Collections.Generic.List[object]
+    $subKeys = New-Object System.Collections.Generic.List[object]
+    try {
+        foreach ($name in $key.GetValueNames()) {
+            if ($SkipInstallPath -and $name -ieq 'InstallPath') {
+                continue
+            }
+            $values.Add([pscustomobject]@{
+                    Name  = $name
+                    Kind  = $key.GetValueKind($name)
+                    Value = $key.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                }) | Out-Null
+        }
+        foreach ($childName in $key.GetSubKeyNames()) {
+            $childRelative = "$RelativePath\$childName"
+            $childSnapshot = Read-RegistrySubTree -RelativePath $childRelative
+            if ($null -ne $childSnapshot) {
+                $subKeys.Add([pscustomobject]@{
+                        Name     = $childName
+                        Snapshot = $childSnapshot
+                    }) | Out-Null
+            }
+        }
+    }
+    finally {
+        $key.Close()
+    }
+
+    return [pscustomobject]@{
+        Values  = $values
+        SubKeys = $subKeys
+    }
+}
+
+function Restore-RegistrySubTree {
+    param(
+        [Parameter(Mandatory = $true)]
+        [Microsoft.Win32.RegistryKey]$TargetKey,
+
+        [Parameter(Mandatory = $true)]
+        [object]$Snapshot
+    )
+
+    foreach ($item in $Snapshot.Values) {
+        if ($null -eq $item.Value) {
+            continue
+        }
+        $TargetKey.SetValue($item.Name, $item.Value, $item.Kind)
+    }
+
+    foreach ($child in $Snapshot.SubKeys) {
+        $childKey = $TargetKey.CreateSubKey($child.Name, $true)
+        if ($null -eq $childKey) {
+            throw "Failed to recreate subkey '$($child.Name)' under '$($TargetKey.Name)'."
+        }
+        try {
+            Restore-RegistrySubTree -TargetKey $childKey -Snapshot $child.Snapshot
+        }
+        finally {
+            $childKey.Close()
+        }
+    }
+}
+
 function Protect-UserNodeInstallPathKey {
     # The official Node.js MSI AppSearch reads HKCU\SOFTWARE\Node.js\InstallPath
     # after HKLM and overrides INSTALLDIR even when INSTALLDIR is passed on the
-    # command line. Clear InstallPath and lock HKCU\SOFTWARE\Node.js to SYSTEM
-    # and Administrators before installing nodejs-lts so the logged-on user
-    # cannot steer the machine PATH entry to a user-writable directory.
+    # command line. Replace HKCU\SOFTWARE\Node.js with a fresh key locked to
+    # SYSTEM and Administrators before installing nodejs-lts so any pre-opened
+    # handle is invalidated and the logged-on user cannot steer the machine PATH
+    # entry to a user-writable directory, while preserving unrelated values and
+    # MSI component subkeys (such as HKCU\SOFTWARE\Node.js\Components).
     $relative = 'SOFTWARE\Node.js'
     $keyPath = 'HKCU:\SOFTWARE\Node.js'
     $parentPath = 'HKCU:\SOFTWARE'
@@ -715,47 +799,24 @@ function Protect-UserNodeInstallPathKey {
             return
         }
 
-        $preserved = New-Object System.Collections.Generic.List[object]
-        $existing = $hive.OpenSubKey($relative)
-        if ($null -ne $existing) {
-            try {
-                if ($existing.GetSubKeyNames().Length -gt 0) {
-                    throw "HKCU\$relative has subkeys, so it cannot be replaced without deleting them."
-                }
-                foreach ($name in $existing.GetValueNames()) {
-                    if ($name -ieq 'InstallPath') {
-                        continue
-                    }
-                    $preserved.Add([pscustomobject]@{
-                            Name  = $name
-                            Kind  = $existing.GetValueKind($name)
-                            Value = $existing.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-                        }) | Out-Null
-                }
-            }
-            finally {
-                $existing.Close()
-            }
-
-            # Deleting and recreating invalidates any handle opened by the user beforehand.
-            $hive.DeleteSubKey($relative, $true)
+        $snapshot = Read-RegistrySubTree -RelativePath $relative -SkipInstallPath
+        if ($null -ne $snapshot) {
+            # Deleting the full tree invalidates any handle opened beforehand on Node.js or its subkeys.
+            $hive.DeleteSubKeyTree($relative, $true)
         }
 
         [RegistryIntegrityLabel]::CreateWithLabel($relative, 'D:P(A;;KA;;;SY)(A;;KA;;;BA)')
-        $created = $hive.OpenSubKey($relative, $true)
-        if ($null -eq $created) {
-            throw "HKCU\$relative could not be reopened after it was created."
-        }
-        try {
-            foreach ($item in $preserved) {
-                if ($null -eq $item.Value) {
-                    continue
-                }
-                $created.SetValue($item.Name, $item.Value, $item.Kind)
+        if ($null -ne $snapshot) {
+            $created = $hive.OpenSubKey($relative, $true)
+            if ($null -eq $created) {
+                throw "HKCU\$relative could not be reopened after it was created."
             }
-        }
-        finally {
-            $created.Close()
+            try {
+                Restore-RegistrySubTree -TargetKey $created -Snapshot $snapshot
+            }
+            finally {
+                $created.Close()
+            }
         }
         Set-UserKeyIntegrityLabel -SubKey $relative -Label 'S:(ML;;NW;;;HI)'
         return
