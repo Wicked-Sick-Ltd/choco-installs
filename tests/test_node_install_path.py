@@ -1002,11 +1002,14 @@ class InstallScriptTests(unittest.TestCase):
     def test_windows_node_key_recreation_preserves_subtrees_and_rejects_symlinks(self) -> None:
         script = (REPO_ROOT / "install.ps1").read_text(encoding="utf-8")
         self.assertIn("REG_CREATED_NEW_KEY", script)
-        self.assertIn("[RegistryIntegrityLabel]::DeleteTreeNoFollow($relative)", script)
+        self.assertIn(
+            "[RegistryIntegrityLabel]::OpenTreeNoFollow($relative, 'InstallPath')",
+            script,
+        )
+        self.assertIn("$opened.DeleteAllNoFollow()", script)
         self.assertNotIn("DeleteSubKeyTree($relative", script)
-        self.assertIn("Read-RegistrySubTree -RelativePath $relative -SkipInstallPath", script)
+        self.assertIn("RegistryKey.FromHandle(new SafeRegistryHandle(handle, false))", script)
         self.assertIn("Restore-RegistrySubTree -TargetKey $created -Snapshot $snapshot", script)
-        self.assertIn("[RegistryIntegrityLabel]::IsSymbolicLink($RelativePath)", script)
         self.assertIn("[RegistryIntegrityLabel]::CreateWithLabel($relative, 'D:P(A;;KA;;;SY)(A;;KA;;;BA)')", script)
 
 

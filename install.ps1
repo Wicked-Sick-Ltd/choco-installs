@@ -394,52 +394,157 @@ public static class RegistryIntegrityLabel
         finally { RegCloseKey(handle); }
     }
 
-    // Recursively deletes a subtree without ever following registry symbolic links.
-    // Every key and child is opened relative to its parent handle with REG_OPTION_OPEN_LINK,
-    // and links are deleted directly via NtDeleteKey without descending into targets.
-    public static void DeleteTreeNoFollow(string subKey)
+    public sealed class RegistryValueSnapshot
     {
-        IntPtr handle;
+        public string Name { get; set; }
+        public RegistryValueKind Kind { get; set; }
+        public object Value { get; set; }
+    }
+
+    public sealed class RegistrySubTreeChild
+    {
+        public string Name { get; set; }
+        public RegistrySubTreeSnapshot Snapshot { get; set; }
+    }
+
+    public sealed class RegistrySubTreeSnapshot
+    {
+        public List<RegistryValueSnapshot> Values { get; set; }
+        public List<RegistrySubTreeChild> SubKeys { get; set; }
+    }
+
+    sealed class OpenTreeNode
+    {
+        public IntPtr Handle;
+        public string Name;
+        public RegistrySubTreeSnapshot Snapshot;
+        public List<OpenTreeNode> Children = new List<OpenTreeNode>();
+    }
+
+    public sealed class OpenRegistrySubTree : IDisposable
+    {
+        private readonly OpenTreeNode _root;
+        private readonly List<OpenTreeNode> _allNodes;
+        private bool _disposed;
+
+        internal OpenRegistrySubTree(OpenTreeNode root, List<OpenTreeNode> allNodes)
+        {
+            _root = root;
+            _allNodes = allNodes;
+        }
+
+        public RegistrySubTreeSnapshot Snapshot { get { return _root.Snapshot; } }
+
+        public void DeleteAllNoFollow()
+        {
+            try
+            {
+                DeleteNodesPostOrder(_root);
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            for (int i = _allNodes.Count - 1; i >= 0; i--)
+            {
+                if (_allNodes[i].Handle != IntPtr.Zero)
+                {
+                    RegCloseKey(_allNodes[i].Handle);
+                    _allNodes[i].Handle = IntPtr.Zero;
+                }
+            }
+        }
+    }
+
+    // Opens the full subtree relative to parent handles using REG_OPTION_OPEN_LINK
+    // with read + enumerate + delete rights before deleting anything, and snapshots
+    // values through those same verified non-link handles. Fails with zero deletions
+    // if any node is a symbolic link or cannot be opened for deletion.
+    public static OpenRegistrySubTree OpenTreeNoFollow(string subKey, string skipRootValue)
+    {
+        IntPtr rootHandle;
         int status = RegOpenKeyEx(
             new IntPtr(HKEY_CURRENT_USER),
             subKey,
             REG_OPTION_OPEN_LINK,
             KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS | DELETE,
-            out handle);
-        if (status == ERROR_FILE_NOT_FOUND) return;
+            out rootHandle);
+        if (status == ERROR_FILE_NOT_FOUND) return null;
         if (status != 0) throw new Win32Exception(status);
+
+        List<OpenTreeNode> allNodes = new List<OpenTreeNode>();
         try
         {
-            DeleteHandleNoFollow(handle, 0);
+            OpenTreeNode root = OpenAndSnapshotNode(rootHandle, subKey, skipRootValue, 0, allNodes);
+            return new OpenRegistrySubTree(root, allNodes);
         }
-        finally { RegCloseKey(handle); }
+        catch
+        {
+            for (int i = allNodes.Count - 1; i >= 0; i--)
+            {
+                if (allNodes[i].Handle != IntPtr.Zero)
+                {
+                    RegCloseKey(allNodes[i].Handle);
+                    allNodes[i].Handle = IntPtr.Zero;
+                }
+            }
+            throw;
+        }
     }
 
-    static void DeleteHandleNoFollow(IntPtr handle, int depth)
+    static OpenTreeNode OpenAndSnapshotNode(IntPtr handle, string name, string skipValue, int depth, List<OpenTreeNode> allNodes)
     {
-        if (depth > 64)
-            throw new InvalidOperationException("Registry subtree depth exceeded while deleting HKCU key.");
+        OpenTreeNode node = new OpenTreeNode();
+        node.Handle = handle;
+        node.Name = name;
+        allNodes.Add(node);
+
+        if (depth > 32)
+            throw new InvalidOperationException("Registry subtree depth exceeded while snapshotting HKCU key.");
 
         if (IsHandleSymbolicLink(handle))
+            throw new InvalidOperationException("Registry key '" + name + "' is a symbolic link and cannot be safely preserved.");
+
+        node.Snapshot = new RegistrySubTreeSnapshot
         {
-            int linkStatus = NtDeleteKey(handle);
-            if (linkStatus != 0)
-                throw new Win32Exception("Deleting the registry link failed with status 0x" + linkStatus.ToString("X8"));
-            return;
+            Values = new List<RegistryValueSnapshot>(),
+            SubKeys = new List<RegistrySubTreeChild>()
+        };
+
+        using (RegistryKey view = RegistryKey.FromHandle(new SafeRegistryHandle(handle, false)))
+        {
+            foreach (string valueName in view.GetValueNames())
+            {
+                if (!string.IsNullOrEmpty(skipValue) && string.Equals(valueName, skipValue, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                node.Snapshot.Values.Add(new RegistryValueSnapshot
+                {
+                    Name = valueName,
+                    Kind = view.GetValueKind(valueName),
+                    Value = view.GetValue(valueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames)
+                });
+            }
         }
 
-        List<string> children = new List<string>();
+        List<string> childNames = new List<string>();
         for (int index = 0; ; index++)
         {
-            StringBuilder name = new StringBuilder(260);
-            int nameLength = name.Capacity;
-            int enumStatus = RegEnumKeyEx(handle, index, name, ref nameLength, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+            StringBuilder childName = new StringBuilder(260);
+            int nameLength = childName.Capacity;
+            int enumStatus = RegEnumKeyEx(handle, index, childName, ref nameLength, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
             if (enumStatus == ERROR_NO_MORE_ITEMS) break;
             if (enumStatus != 0) throw new Win32Exception(enumStatus);
-            children.Add(name.ToString());
+            childNames.Add(childName.ToString());
         }
 
-        foreach (string childName in children)
+        foreach (string childName in childNames)
         {
             IntPtr childHandle;
             int openStatus = RegOpenKeyEx(
@@ -448,18 +553,30 @@ public static class RegistryIntegrityLabel
                 REG_OPTION_OPEN_LINK,
                 KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS | DELETE,
                 out childHandle);
-            if (openStatus == ERROR_FILE_NOT_FOUND) continue;
             if (openStatus != 0) throw new Win32Exception(openStatus);
-            try
+            OpenTreeNode childNode = OpenAndSnapshotNode(childHandle, childName, null, depth + 1, allNodes);
+            node.Children.Add(childNode);
+            node.Snapshot.SubKeys.Add(new RegistrySubTreeChild
             {
-                DeleteHandleNoFollow(childHandle, depth + 1);
-            }
-            finally { RegCloseKey(childHandle); }
+                Name = childName,
+                Snapshot = childNode.Snapshot
+            });
         }
 
-        int deleteStatus = NtDeleteKey(handle);
+        return node;
+    }
+
+    static void DeleteNodesPostOrder(OpenTreeNode node)
+    {
+        foreach (OpenTreeNode child in node.Children)
+        {
+            DeleteNodesPostOrder(child);
+        }
+        int deleteStatus = NtDeleteKey(node.Handle);
         if (deleteStatus != 0)
             throw new Win32Exception("Deleting the registry key failed with status 0x" + deleteStatus.ToString("X8"));
+        RegCloseKey(node.Handle);
+        node.Handle = IntPtr.Zero;
     }
 
     // The label is part of the create, so the new key is never opened while it has no label.
@@ -775,64 +892,6 @@ function Protect-UserCommandProcessorKey {
     Set-CommandProcessorDaclMarker -Relative $relative
 }
 
-function Read-RegistrySubTree {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$RelativePath,
-
-        [switch]$SkipInstallPath,
-
-        [int]$Depth = 0
-    )
-
-    if ($Depth -gt 32) {
-        throw "HKCU\$RelativePath exceeds the maximum safe subtree depth."
-    }
-
-    if ([RegistryIntegrityLabel]::IsSymbolicLink($RelativePath)) {
-        throw "HKCU\$RelativePath is a registry symbolic link and cannot be safely preserved."
-    }
-
-    $hive = [Microsoft.Win32.Registry]::CurrentUser
-    $key = $hive.OpenSubKey($RelativePath)
-    if ($null -eq $key) {
-        return $null
-    }
-
-    $values = New-Object System.Collections.Generic.List[object]
-    $subKeys = New-Object System.Collections.Generic.List[object]
-    try {
-        foreach ($name in $key.GetValueNames()) {
-            if ($SkipInstallPath -and $name -ieq 'InstallPath') {
-                continue
-            }
-            $values.Add([pscustomobject]@{
-                    Name  = $name
-                    Kind  = $key.GetValueKind($name)
-                    Value = $key.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-                }) | Out-Null
-        }
-        foreach ($childName in $key.GetSubKeyNames()) {
-            $childRelative = "$RelativePath\$childName"
-            $childSnapshot = Read-RegistrySubTree -RelativePath $childRelative -Depth ($Depth + 1)
-            if ($null -ne $childSnapshot) {
-                $subKeys.Add([pscustomobject]@{
-                        Name     = $childName
-                        Snapshot = $childSnapshot
-                    }) | Out-Null
-            }
-        }
-    }
-    finally {
-        $key.Close()
-    }
-
-    return [pscustomobject]@{
-        Values  = $values
-        SubKeys = $subKeys
-    }
-}
-
 function Restore-RegistrySubTree {
     param(
         [Parameter(Mandatory = $true)]
@@ -886,15 +945,26 @@ function Protect-UserNodeInstallPathKey {
             return
         }
 
-        $snapshot = Read-RegistrySubTree -RelativePath $relative -SkipInstallPath
-        if ($null -ne $snapshot) {
-            # Deleting the full tree via link-aware handles invalidates any handle opened
-            # beforehand on Node.js or its subkeys without ever following a planted symlink.
-            [RegistryIntegrityLabel]::DeleteTreeNoFollow($relative)
+        $opened = [RegistryIntegrityLabel]::OpenTreeNoFollow($relative, 'InstallPath')
+        if ($null -eq $opened) {
+            [RegistryIntegrityLabel]::CreateWithLabel($relative, 'D:P(A;;KA;;;SY)(A;;KA;;;BA)')
+            Set-UserKeyIntegrityLabel -SubKey $relative -Label 'S:(ML;;NW;;;HI)'
+            return
         }
 
-        [RegistryIntegrityLabel]::CreateWithLabel($relative, 'D:P(A;;KA;;;SY)(A;;KA;;;BA)')
-        if ($null -ne $snapshot) {
+        $recoveryDir = $null
+        try {
+            $snapshot = $opened.Snapshot
+            # Persist snapshot to an admin-only directory before deleting any key.
+            $recoveryDir = New-ProtectedTempDirectory
+            $recoveryFile = Join-Path -Path $recoveryDir -ChildPath 'hkcu-nodejs-backup.json'
+            $snapshot | ConvertTo-Json -Depth 32 | Set-Content -LiteralPath $recoveryFile -Encoding UTF8 -ErrorAction Stop
+
+            $opened.DeleteAllNoFollow()
+            $opened.Dispose()
+            $opened = $null
+
+            [RegistryIntegrityLabel]::CreateWithLabel($relative, 'D:P(A;;KA;;;SY)(A;;KA;;;BA)')
             $created = $hive.OpenSubKey($relative, $true)
             if ($null -eq $created) {
                 throw "HKCU\$relative could not be reopened after it was created."
@@ -905,8 +975,23 @@ function Protect-UserNodeInstallPathKey {
             finally {
                 $created.Close()
             }
+            Set-UserKeyIntegrityLabel -SubKey $relative -Label 'S:(ML;;NW;;;HI)'
+
+            Remove-Item -LiteralPath $recoveryDir -Recurse -Force -ErrorAction SilentlyContinue
+            $recoveryDir = $null
         }
-        Set-UserKeyIntegrityLabel -SubKey $relative -Label 'S:(ML;;NW;;;HI)'
+        catch {
+            if ($null -ne $opened) {
+                $opened.Dispose()
+                $opened = $null
+            }
+            if ($null -ne $recoveryDir) {
+                $Script:InstallRecoveryFailed = $true
+                Write-Warning "HKCU\$relative replacement failed; preserved snapshot kept in admin-only directory '$recoveryDir'."
+                Write-Log "FAIL replace HKCU\$relative; recovery snapshot kept at $recoveryDir"
+            }
+            throw
+        }
         return
     }
 
