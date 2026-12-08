@@ -382,6 +382,8 @@ public static class RegistryIntegrityLabel
     }
 
     // The label is part of the create, so the new key is never opened while it has no label.
+    private const int REG_CREATED_NEW_KEY = 1;
+
     public static void CreateWithLabel(string subKey, string sddl)
     {
         IntPtr descriptor;
@@ -402,6 +404,8 @@ public static class RegistryIntegrityLabel
                 int status = RegCreateKeyEx(new IntPtr(HKEY_CURRENT_USER), subKey, 0, null, 0, 0xF003F, buffer, out handle, out disposition);
                 if (status != 0) throw new Win32Exception(status);
                 RegCloseKey(handle);
+                if (disposition != REG_CREATED_NEW_KEY)
+                    throw new InvalidOperationException("HKCU\\" + subKey + " already existed when recreating with a protected DACL.");
             }
             finally { Marshal.FreeHGlobal(buffer); }
         }
@@ -712,50 +716,25 @@ function Protect-UserNodeInstallPathKey {
         }
 
         $preserved = New-Object System.Collections.Generic.List[object]
-        $hasSubKeys = $false
         $existing = $hive.OpenSubKey($relative)
         if ($null -ne $existing) {
             try {
-                $hasSubKeys = $existing.GetSubKeyNames().Length -gt 0
-                if (-not $hasSubKeys) {
-                    foreach ($name in $existing.GetValueNames()) {
-                        if ($name -ieq 'InstallPath') {
-                            continue
-                        }
-                        $preserved.Add([pscustomobject]@{
-                                Name  = $name
-                                Kind  = $existing.GetValueKind($name)
-                                Value = $existing.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-                            }) | Out-Null
+                if ($existing.GetSubKeyNames().Length -gt 0) {
+                    throw "HKCU\$relative has subkeys, so it cannot be replaced without deleting them."
+                }
+                foreach ($name in $existing.GetValueNames()) {
+                    if ($name -ieq 'InstallPath') {
+                        continue
                     }
+                    $preserved.Add([pscustomobject]@{
+                            Name  = $name
+                            Kind  = $existing.GetValueKind($name)
+                            Value = $existing.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                        }) | Out-Null
                 }
             }
             finally {
                 $existing.Close()
-            }
-
-            if ($hasSubKeys) {
-                $acl = Get-Acl -Path $keyPath
-                $adminsSid = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
-                $systemSid = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
-                $acl.SetOwner($adminsSid)
-                $acl.SetAccessRuleProtection($true, $false)
-                foreach ($existingRule in @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) {
-                    $null = $acl.RemoveAccessRule($existingRule)
-                }
-                foreach ($sid in @($systemSid, $adminsSid)) {
-                    $rule = New-Object System.Security.AccessControl.RegistryAccessRule(
-                        $sid,
-                        [System.Security.AccessControl.RegistryRights]::FullControl,
-                        [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit',
-                        [System.Security.AccessControl.PropagationFlags]::None,
-                        [System.Security.AccessControl.AccessControlType]::Allow)
-                    $acl.AddAccessRule($rule)
-                }
-                Set-Acl -Path $keyPath -AclObject $acl
-                Set-UserKeyIntegrityLabel -SubKey $relative -Label 'S:(ML;;NW;;;HI)'
-                Remove-ItemProperty -Path $keyPath -Name 'InstallPath' -ErrorAction SilentlyContinue
-                return
             }
 
             # Deleting and recreating invalidates any handle opened by the user beforehand.
@@ -799,7 +778,11 @@ function Protect-UserNodeInstallPathKey {
         $acl.Aces.Add(@{ sid = 'BUILTIN\Administrators'; rights = @('full') })
     }
     Set-Acl -Path $keyPath -AclObject $acl
-    Remove-ItemProperty -Path $keyPath -Name 'InstallPath' -ErrorAction SilentlyContinue
+    Remove-ItemProperty -Path $keyPath -Name 'InstallPath'
+    $remaining = Get-ItemProperty -Path $keyPath -Name 'InstallPath'
+    if ($null -ne $remaining -and -not [string]::IsNullOrEmpty([string]$remaining.InstallPath)) {
+        throw "HKCU\$relative InstallPath is still set after removal."
+    }
 }
 
 function Get-InstallRecoveryPath {

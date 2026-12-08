@@ -749,23 +749,50 @@ function choco {
     & $python -c 'import sys; sys.exit(0)'
 }
 
+function Set-ExecutionPolicy {
+    param(
+        [string]$ExecutionPolicy,
+        [string]$Scope,
+        [switch]$Force
+    )
+}
+
+function New-Object {
+    [CmdletBinding()]
+    param(
+        [Parameter(Position = 0)]
+        [object]$TypeName,
+
+        [Parameter(Position = 1)]
+        [object[]]$ArgumentList,
+
+        [switch]$ComObject
+    )
+
+    if ([string]$TypeName -eq 'System.Net.WebClient') {
+        $client = [pscustomobject]@{}
+        Add-Member -InputObject $client -MemberType ScriptMethod -Name DownloadString -Value {
+            param($Url)
+            return ''
+        }
+        return $client
+    }
+
+    $forward = @{}
+    if ($PSBoundParameters.ContainsKey('TypeName')) {
+        $forward['TypeName'] = $TypeName
+    }
+    if ($PSBoundParameters.ContainsKey('ArgumentList')) {
+        $forward['ArgumentList'] = $ArgumentList
+    }
+    if ($ComObject) {
+        $forward['ComObject'] = $true
+    }
+    Microsoft.PowerShell.Utility\New-Object @forward
+}
+
 if ($env:NODE_INSTALL_TEST_SKIP_INSTALL -ne '1') {
-    $tokens = $null
-    $errors = $null
-    $ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$errors)
-    if ($errors -and $errors.Count -gt 0) { throw ($errors | Out-String) }
-    $parts = New-Object System.Collections.Generic.List[string]
-    if ($null -ne $ast.ParamBlock) {
-        $parts.Add($ast.ParamBlock.Extent.Text) | Out-Null
-    }
-    foreach ($stmt in $ast.EndBlock.Statements) {
-        $text = $stmt.Extent.Text
-        if ($text -like '*community.chocolatey.org/install.ps1*') { continue }
-        $parts.Add($text) | Out-Null
-    }
-    # param() is only legal at the start of a scriptblock, not under Invoke-Expression.
-    $replay = [scriptblock]::Create(($parts -join "`n"))
-    & $replay
+    . $scriptPath
 }
 """
 
