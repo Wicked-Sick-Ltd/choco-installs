@@ -413,7 +413,7 @@ public static class RegistryIntegrityLabel
         public List<RegistrySubTreeChild> SubKeys { get; set; }
     }
 
-    sealed class OpenTreeNode
+    internal sealed class OpenTreeNode
     {
         public IntPtr Handle;
         public string Name;
@@ -506,7 +506,7 @@ public static class RegistryIntegrityLabel
         node.Name = name;
         allNodes.Add(node);
 
-        if (depth > 32)
+        if (depth > 16)
             throw new InvalidOperationException("Registry subtree depth exceeded while snapshotting HKCU key.");
 
         if (IsHandleSymbolicLink(handle))
@@ -958,7 +958,7 @@ function Protect-UserNodeInstallPathKey {
             # Persist snapshot to an admin-only directory before deleting any key.
             $recoveryDir = New-ProtectedTempDirectory
             $recoveryFile = Join-Path -Path $recoveryDir -ChildPath 'hkcu-nodejs-backup.json'
-            $snapshot | ConvertTo-Json -Depth 32 | Set-Content -LiteralPath $recoveryFile -Encoding UTF8 -ErrorAction Stop
+            $snapshot | ConvertTo-Json -Depth 100 -WarningAction Stop | Set-Content -LiteralPath $recoveryFile -Encoding UTF8 -ErrorAction Stop
 
             $opened.DeleteAllNoFollow()
             $opened.Dispose()
