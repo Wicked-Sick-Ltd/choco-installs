@@ -1,4 +1,4 @@
-# =========================================================
+﻿# =========================================================
 # Chocolatey bootstrap for a new Windows machine
 # =========================================================
 
@@ -688,6 +688,118 @@ function Protect-UserCommandProcessorKey {
     }
     Set-UserKeyIntegrityLabel -SubKey $relative -Label 'S:(ML;;NW;;;HI)'
     Set-CommandProcessorDaclMarker -Relative $relative
+}
+
+function Protect-UserNodeInstallPathKey {
+    # The official Node.js MSI AppSearch reads HKCU\SOFTWARE\Node.js\InstallPath
+    # after HKLM and overrides INSTALLDIR even when INSTALLDIR is passed on the
+    # command line. Clear InstallPath and lock HKCU\SOFTWARE\Node.js to SYSTEM
+    # and Administrators before installing nodejs-lts so the logged-on user
+    # cannot steer the machine PATH entry to a user-writable directory.
+    $relative = 'SOFTWARE\Node.js'
+    $keyPath = 'HKCU:\SOFTWARE\Node.js'
+    $parentPath = 'HKCU:\SOFTWARE'
+
+    if ($OnWindows) {
+        $hive = [Microsoft.Win32.Registry]::CurrentUser
+        if ([RegistryIntegrityLabel]::IsSymbolicLink($relative)) {
+            [RegistryIntegrityLabel]::DeleteSymbolicLink($relative)
+            [RegistryIntegrityLabel]::CreateWithLabel($relative, 'D:P(A;;KA;;;SY)(A;;KA;;;BA)')
+            Set-UserKeyIntegrityLabel -SubKey $relative -Label 'S:(ML;;NW;;;HI)'
+            Write-Warning "Replaced the registry link at HKCU\$relative so a user-controlled InstallPath cannot redirect nodejs-lts."
+            Write-Log "Replaced registry link: HKCU\$relative"
+            return
+        }
+
+        $preserved = New-Object System.Collections.Generic.List[object]
+        $hasSubKeys = $false
+        $existing = $hive.OpenSubKey($relative)
+        if ($null -ne $existing) {
+            try {
+                $hasSubKeys = $existing.GetSubKeyNames().Length -gt 0
+                if (-not $hasSubKeys) {
+                    foreach ($name in $existing.GetValueNames()) {
+                        if ($name -ieq 'InstallPath') {
+                            continue
+                        }
+                        $preserved.Add([pscustomobject]@{
+                                Name  = $name
+                                Kind  = $existing.GetValueKind($name)
+                                Value = $existing.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                            }) | Out-Null
+                    }
+                }
+            }
+            finally {
+                $existing.Close()
+            }
+
+            if ($hasSubKeys) {
+                $acl = Get-Acl -Path $keyPath
+                $adminsSid = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
+                $systemSid = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+                $acl.SetOwner($adminsSid)
+                $acl.SetAccessRuleProtection($true, $false)
+                foreach ($existingRule in @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) {
+                    $null = $acl.RemoveAccessRule($existingRule)
+                }
+                foreach ($sid in @($systemSid, $adminsSid)) {
+                    $rule = New-Object System.Security.AccessControl.RegistryAccessRule(
+                        $sid,
+                        [System.Security.AccessControl.RegistryRights]::FullControl,
+                        [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit',
+                        [System.Security.AccessControl.PropagationFlags]::None,
+                        [System.Security.AccessControl.AccessControlType]::Allow)
+                    $acl.AddAccessRule($rule)
+                }
+                Set-Acl -Path $keyPath -AclObject $acl
+                Set-UserKeyIntegrityLabel -SubKey $relative -Label 'S:(ML;;NW;;;HI)'
+                Remove-ItemProperty -Path $keyPath -Name 'InstallPath' -ErrorAction SilentlyContinue
+                return
+            }
+
+            # Deleting and recreating invalidates any handle opened by the user beforehand.
+            $hive.DeleteSubKey($relative, $true)
+        }
+
+        [RegistryIntegrityLabel]::CreateWithLabel($relative, 'D:P(A;;KA;;;SY)(A;;KA;;;BA)')
+        $created = $hive.OpenSubKey($relative, $true)
+        if ($null -eq $created) {
+            throw "HKCU\$relative could not be reopened after it was created."
+        }
+        try {
+            foreach ($item in $preserved) {
+                if ($null -eq $item.Value) {
+                    continue
+                }
+                $created.SetValue($item.Name, $item.Value, $item.Kind)
+            }
+        }
+        finally {
+            $created.Close()
+        }
+        Set-UserKeyIntegrityLabel -SubKey $relative -Label 'S:(ML;;NW;;;HI)'
+        return
+    }
+
+    if (-not (Test-Path -Path $keyPath) -and -not (Test-Path -Path $parentPath)) {
+        return
+    }
+
+    if (-not (Test-Path -Path $keyPath)) {
+        New-Item -Path $keyPath -Force | Out-Null
+    }
+
+    $acl = Get-Acl -Path $keyPath
+    $acl.SetOwner('BUILTIN\Administrators')
+    $acl.SetAccessRuleProtection($true, $false)
+    if ($null -ne $acl.PSObject.Properties['Aces']) {
+        $acl.Aces.Clear()
+        $acl.Aces.Add(@{ sid = 'NT AUTHORITY\SYSTEM'; rights = @('full') })
+        $acl.Aces.Add(@{ sid = 'BUILTIN\Administrators'; rights = @('full') })
+    }
+    Set-Acl -Path $keyPath -AclObject $acl
+    Remove-ItemProperty -Path $keyPath -Name 'InstallPath' -ErrorAction SilentlyContinue
 }
 
 function Get-InstallRecoveryPath {
@@ -1397,6 +1509,10 @@ foreach ($pkg in $packages) {
         # ChocolateyInstall or download URL.
         Use-ProtectedTemp
         Use-MachineChocolateyVariables
+
+        if ($pkg -eq 'nodejs-lts') {
+            Protect-UserNodeInstallPathKey
+        }
 
         # Chocolatey's bootstrap often leaves ErrorAction Stop. Under Stop,
         # 2>&1 turns choco's own stderr into a terminating error on Windows
