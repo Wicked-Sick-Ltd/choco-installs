@@ -1,4 +1,4 @@
-# =========================================================
+﻿# =========================================================
 # Chocolatey bootstrap for a new Windows machine
 # =========================================================
 
@@ -288,8 +288,10 @@ $OnWindows = [System.Environment]::OSVersion.Platform -eq [System.PlatformID]::W
 if ($OnWindows) {
     Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Text;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
@@ -310,13 +312,19 @@ public static class RegistryIntegrityLabel
 
     const int HKEY_CURRENT_USER = unchecked((int)0x80000001);
     const int KEY_QUERY_VALUE = 0x0001;
+    const int KEY_ENUMERATE_SUB_KEYS = 0x0008;
     const int DELETE = 0x00010000;
     const int REG_OPTION_OPEN_LINK = 0x0008;
     const int REG_LINK = 6;
+    const int ERROR_FILE_NOT_FOUND = 2;
+    const int ERROR_NO_MORE_ITEMS = 259;
 
     // Opening a registry link without this option follows it and would delete the target.
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
     static extern int RegOpenKeyEx(IntPtr key, string subKey, int options, int desired, out IntPtr result);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    static extern int RegEnumKeyEx(IntPtr key, int index, StringBuilder name, ref int nameLength, IntPtr reserved, IntPtr className, IntPtr classLength, IntPtr lastWriteTime);
 
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
     static extern int RegQueryValueEx(IntPtr key, string name, IntPtr reserved, out int type, IntPtr data, ref int length);
@@ -351,6 +359,15 @@ public static class RegistryIntegrityLabel
         finally { LocalFree(descriptor); }
     }
 
+    static bool IsHandleSymbolicLink(IntPtr handle)
+    {
+        int type = 0;
+        int length = 0;
+        // A null buffer returns ERROR_MORE_DATA (234) when the value exists, with the type filled in.
+        int status = RegQueryValueEx(handle, "SymbolicLinkValue", IntPtr.Zero, out type, IntPtr.Zero, ref length);
+        return (status == 0 || status == 234) && type == REG_LINK;
+    }
+
     public static bool IsSymbolicLink(string subKey)
     {
         IntPtr handle;
@@ -358,11 +375,7 @@ public static class RegistryIntegrityLabel
         if (status != 0) return false;
         try
         {
-            int type = 0;
-            int length = 0;
-            // A null buffer returns ERROR_MORE_DATA (234) when the value exists, with the type filled in.
-            status = RegQueryValueEx(handle, "SymbolicLinkValue", IntPtr.Zero, out type, IntPtr.Zero, ref length);
-            return (status == 0 || status == 234) && type == REG_LINK;
+            return IsHandleSymbolicLink(handle);
         }
         finally { RegCloseKey(handle); }
     }
@@ -381,7 +394,194 @@ public static class RegistryIntegrityLabel
         finally { RegCloseKey(handle); }
     }
 
+    public sealed class RegistryValueSnapshot
+    {
+        public string Name { get; set; }
+        public RegistryValueKind Kind { get; set; }
+        public object Value { get; set; }
+    }
+
+    public sealed class RegistrySubTreeChild
+    {
+        public string Name { get; set; }
+        public RegistrySubTreeSnapshot Snapshot { get; set; }
+    }
+
+    public sealed class RegistrySubTreeSnapshot
+    {
+        public List<RegistryValueSnapshot> Values { get; set; }
+        public List<RegistrySubTreeChild> SubKeys { get; set; }
+    }
+
+    internal sealed class OpenTreeNode
+    {
+        public IntPtr Handle;
+        public string Name;
+        public RegistrySubTreeSnapshot Snapshot;
+        public List<OpenTreeNode> Children = new List<OpenTreeNode>();
+    }
+
+    public sealed class OpenRegistrySubTree : IDisposable
+    {
+        private readonly OpenTreeNode _root;
+        private readonly List<OpenTreeNode> _allNodes;
+        private bool _disposed;
+
+        internal OpenRegistrySubTree(OpenTreeNode root, List<OpenTreeNode> allNodes)
+        {
+            _root = root;
+            _allNodes = allNodes;
+        }
+
+        public RegistrySubTreeSnapshot Snapshot { get { return _root.Snapshot; } }
+
+        public void DeleteAllNoFollow()
+        {
+            try
+            {
+                DeleteNodesPostOrder(_root);
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            for (int i = _allNodes.Count - 1; i >= 0; i--)
+            {
+                if (_allNodes[i].Handle != IntPtr.Zero)
+                {
+                    RegCloseKey(_allNodes[i].Handle);
+                    _allNodes[i].Handle = IntPtr.Zero;
+                }
+            }
+        }
+    }
+
+    // Opens the full subtree relative to parent handles using REG_OPTION_OPEN_LINK
+    // with read + enumerate + delete rights before deleting anything, and snapshots
+    // values through those same verified non-link handles. Fails with zero deletions
+    // if any node is a symbolic link or cannot be opened for deletion.
+    public static OpenRegistrySubTree OpenTreeNoFollow(string subKey, string skipRootValue)
+    {
+        IntPtr rootHandle;
+        int status = RegOpenKeyEx(
+            new IntPtr(HKEY_CURRENT_USER),
+            subKey,
+            REG_OPTION_OPEN_LINK,
+            KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS | DELETE,
+            out rootHandle);
+        if (status == ERROR_FILE_NOT_FOUND) return null;
+        if (status != 0) throw new Win32Exception(status);
+
+        List<OpenTreeNode> allNodes = new List<OpenTreeNode>();
+        try
+        {
+            OpenTreeNode root = OpenAndSnapshotNode(rootHandle, subKey, skipRootValue, 0, allNodes);
+            return new OpenRegistrySubTree(root, allNodes);
+        }
+        catch
+        {
+            for (int i = allNodes.Count - 1; i >= 0; i--)
+            {
+                if (allNodes[i].Handle != IntPtr.Zero)
+                {
+                    RegCloseKey(allNodes[i].Handle);
+                    allNodes[i].Handle = IntPtr.Zero;
+                }
+            }
+            throw;
+        }
+    }
+
+    static OpenTreeNode OpenAndSnapshotNode(IntPtr handle, string name, string skipValue, int depth, List<OpenTreeNode> allNodes)
+    {
+        OpenTreeNode node = new OpenTreeNode();
+        node.Handle = handle;
+        node.Name = name;
+        allNodes.Add(node);
+
+        if (depth > 16)
+            throw new InvalidOperationException("Registry subtree depth exceeded while snapshotting HKCU key.");
+
+        if (IsHandleSymbolicLink(handle))
+            throw new InvalidOperationException("Registry key '" + name + "' is a symbolic link and cannot be safely preserved.");
+
+        node.Snapshot = new RegistrySubTreeSnapshot
+        {
+            Values = new List<RegistryValueSnapshot>(),
+            SubKeys = new List<RegistrySubTreeChild>()
+        };
+
+        using (RegistryKey view = RegistryKey.FromHandle(new SafeRegistryHandle(handle, false)))
+        {
+            foreach (string valueName in view.GetValueNames())
+            {
+                if (!string.IsNullOrEmpty(skipValue) && string.Equals(valueName, skipValue, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                node.Snapshot.Values.Add(new RegistryValueSnapshot
+                {
+                    Name = valueName,
+                    Kind = view.GetValueKind(valueName),
+                    Value = view.GetValue(valueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames)
+                });
+            }
+        }
+
+        List<string> childNames = new List<string>();
+        for (int index = 0; ; index++)
+        {
+            StringBuilder childName = new StringBuilder(260);
+            int nameLength = childName.Capacity;
+            int enumStatus = RegEnumKeyEx(handle, index, childName, ref nameLength, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+            if (enumStatus == ERROR_NO_MORE_ITEMS) break;
+            if (enumStatus != 0) throw new Win32Exception(enumStatus);
+            childNames.Add(childName.ToString());
+        }
+
+        foreach (string childName in childNames)
+        {
+            IntPtr childHandle;
+            int openStatus = RegOpenKeyEx(
+                handle,
+                childName,
+                REG_OPTION_OPEN_LINK,
+                KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS | DELETE,
+                out childHandle);
+            if (openStatus != 0) throw new Win32Exception(openStatus);
+            OpenTreeNode childNode = OpenAndSnapshotNode(childHandle, childName, null, depth + 1, allNodes);
+            node.Children.Add(childNode);
+            node.Snapshot.SubKeys.Add(new RegistrySubTreeChild
+            {
+                Name = childName,
+                Snapshot = childNode.Snapshot
+            });
+        }
+
+        return node;
+    }
+
+    static void DeleteNodesPostOrder(OpenTreeNode node)
+    {
+        foreach (OpenTreeNode child in node.Children)
+        {
+            DeleteNodesPostOrder(child);
+        }
+        int deleteStatus = NtDeleteKey(node.Handle);
+        if (deleteStatus != 0)
+            throw new Win32Exception("Deleting the registry key failed with status 0x" + deleteStatus.ToString("X8"));
+        RegCloseKey(node.Handle);
+        node.Handle = IntPtr.Zero;
+    }
+
     // The label is part of the create, so the new key is never opened while it has no label.
+    private const int REG_CREATED_NEW_KEY = 1;
+
     public static void CreateWithLabel(string subKey, string sddl)
     {
         IntPtr descriptor;
@@ -402,6 +602,8 @@ public static class RegistryIntegrityLabel
                 int status = RegCreateKeyEx(new IntPtr(HKEY_CURRENT_USER), subKey, 0, null, 0, 0xF003F, buffer, out handle, out disposition);
                 if (status != 0) throw new Win32Exception(status);
                 RegCloseKey(handle);
+                if (disposition != REG_CREATED_NEW_KEY)
+                    throw new InvalidOperationException("HKCU\\" + subKey + " already existed when recreating with a protected DACL.");
             }
             finally { Marshal.FreeHGlobal(buffer); }
         }
@@ -688,6 +890,133 @@ function Protect-UserCommandProcessorKey {
     }
     Set-UserKeyIntegrityLabel -SubKey $relative -Label 'S:(ML;;NW;;;HI)'
     Set-CommandProcessorDaclMarker -Relative $relative
+}
+
+function Restore-RegistrySubTree {
+    param(
+        [Parameter(Mandatory = $true)]
+        [Microsoft.Win32.RegistryKey]$TargetKey,
+
+        [Parameter(Mandatory = $true)]
+        [object]$Snapshot
+    )
+
+    foreach ($item in $Snapshot.Values) {
+        if ($null -eq $item.Value) {
+            continue
+        }
+        $TargetKey.SetValue($item.Name, $item.Value, $item.Kind)
+    }
+
+    foreach ($child in $Snapshot.SubKeys) {
+        $childKey = $TargetKey.CreateSubKey($child.Name, $true)
+        if ($null -eq $childKey) {
+            throw "Failed to recreate subkey '$($child.Name)' under '$($TargetKey.Name)'."
+        }
+        try {
+            Restore-RegistrySubTree -TargetKey $childKey -Snapshot $child.Snapshot
+        }
+        finally {
+            $childKey.Close()
+        }
+    }
+}
+
+function Protect-UserNodeInstallPathKey {
+    # The official Node.js MSI AppSearch reads HKCU\SOFTWARE\Node.js\InstallPath
+    # after HKLM and overrides INSTALLDIR even when INSTALLDIR is passed on the
+    # command line. Replace HKCU\SOFTWARE\Node.js with a fresh key locked to
+    # SYSTEM and Administrators before installing nodejs-lts so any pre-opened
+    # handle is invalidated and the logged-on user cannot steer the machine PATH
+    # entry to a user-writable directory, while preserving unrelated values and
+    # MSI component subkeys (such as HKCU\SOFTWARE\Node.js\Components).
+    $relative = 'SOFTWARE\Node.js'
+    $keyPath = 'HKCU:\SOFTWARE\Node.js'
+    $parentPath = 'HKCU:\SOFTWARE'
+
+    if ($OnWindows) {
+        $hive = [Microsoft.Win32.Registry]::CurrentUser
+        if ([RegistryIntegrityLabel]::IsSymbolicLink($relative)) {
+            [RegistryIntegrityLabel]::DeleteSymbolicLink($relative)
+            [RegistryIntegrityLabel]::CreateWithLabel($relative, 'D:P(A;;KA;;;SY)(A;;KA;;;BA)')
+            Set-UserKeyIntegrityLabel -SubKey $relative -Label 'S:(ML;;NW;;;HI)'
+            Write-Warning "Replaced the registry link at HKCU\$relative so a user-controlled InstallPath cannot redirect nodejs-lts."
+            Write-Log "Replaced registry link: HKCU\$relative"
+            return
+        }
+
+        $opened = [RegistryIntegrityLabel]::OpenTreeNoFollow($relative, 'InstallPath')
+        if ($null -eq $opened) {
+            [RegistryIntegrityLabel]::CreateWithLabel($relative, 'D:P(A;;KA;;;SY)(A;;KA;;;BA)')
+            Set-UserKeyIntegrityLabel -SubKey $relative -Label 'S:(ML;;NW;;;HI)'
+            return
+        }
+
+        $recoveryDir = $null
+        try {
+            $snapshot = $opened.Snapshot
+            # Persist snapshot to an admin-only directory before deleting any key.
+            $recoveryDir = New-ProtectedTempDirectory
+            $recoveryFile = Join-Path -Path $recoveryDir -ChildPath 'hkcu-nodejs-backup.json'
+            $snapshot | ConvertTo-Json -Depth 100 -WarningAction Stop | Set-Content -LiteralPath $recoveryFile -Encoding UTF8 -ErrorAction Stop
+
+            $opened.DeleteAllNoFollow()
+            $opened.Dispose()
+            $opened = $null
+
+            [RegistryIntegrityLabel]::CreateWithLabel($relative, 'D:P(A;;KA;;;SY)(A;;KA;;;BA)')
+            $created = $hive.OpenSubKey($relative, $true)
+            if ($null -eq $created) {
+                throw "HKCU\$relative could not be reopened after it was created."
+            }
+            try {
+                Restore-RegistrySubTree -TargetKey $created -Snapshot $snapshot
+            }
+            finally {
+                $created.Close()
+            }
+            Set-UserKeyIntegrityLabel -SubKey $relative -Label 'S:(ML;;NW;;;HI)'
+
+            Remove-Item -LiteralPath $recoveryDir -Recurse -Force -ErrorAction SilentlyContinue
+            $recoveryDir = $null
+        }
+        catch {
+            if ($null -ne $opened) {
+                $opened.Dispose()
+                $opened = $null
+            }
+            if ($null -ne $recoveryDir) {
+                $Script:InstallRecoveryFailed = $true
+                Write-Warning "HKCU\$relative replacement failed; preserved snapshot kept in admin-only directory '$recoveryDir'."
+                Write-Log "FAIL replace HKCU\$relative; recovery snapshot kept at $recoveryDir"
+            }
+            throw
+        }
+        return
+    }
+
+    if (-not (Test-Path -Path $keyPath) -and -not (Test-Path -Path $parentPath)) {
+        return
+    }
+
+    if (-not (Test-Path -Path $keyPath)) {
+        New-Item -Path $keyPath -Force | Out-Null
+    }
+
+    $acl = Get-Acl -Path $keyPath
+    $acl.SetOwner('BUILTIN\Administrators')
+    $acl.SetAccessRuleProtection($true, $false)
+    if ($null -ne $acl.PSObject.Properties['Aces']) {
+        $acl.Aces.Clear()
+        $acl.Aces.Add(@{ sid = 'NT AUTHORITY\SYSTEM'; rights = @('full') })
+        $acl.Aces.Add(@{ sid = 'BUILTIN\Administrators'; rights = @('full') })
+    }
+    Set-Acl -Path $keyPath -AclObject $acl
+    Remove-ItemProperty -Path $keyPath -Name 'InstallPath'
+    $remaining = Get-ItemProperty -Path $keyPath -Name 'InstallPath'
+    if ($null -ne $remaining -and -not [string]::IsNullOrEmpty([string]$remaining.InstallPath)) {
+        throw "HKCU\$relative InstallPath is still set after removal."
+    }
 }
 
 function Get-InstallRecoveryPath {
@@ -1397,6 +1726,10 @@ foreach ($pkg in $packages) {
         # ChocolateyInstall or download URL.
         Use-ProtectedTemp
         Use-MachineChocolateyVariables
+
+        if ($pkg -eq 'nodejs-lts') {
+            Protect-UserNodeInstallPathKey
+        }
 
         # Chocolatey's bootstrap often leaves ErrorAction Stop. Under Stop,
         # 2>&1 turns choco's own stderr into a terminating error on Windows
