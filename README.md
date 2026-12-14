@@ -61,7 +61,7 @@ If script execution is blocked, PowerShell can show an error similar to:
 
 ## Cloud agent environment
 
-Cursor Cloud Agents run on Linux. `.cursor/install.sh` installs PowerShell 7, PSScriptAnalyzer, and Pester so agents can parse-check and lint the scripts in this repo. Chocolatey (`choco`) cannot run on the Linux VM. `install.ps1` is a Windows bootstrap and is not executed there. No secret environment variables are required.
+Cursor Cloud Agents run on Linux. `.cursor/install.sh` installs PowerShell 7, PSScriptAnalyzer, Pester, and 7-Zip so agents can parse-check and lint the scripts in this repo and run the Linux test harness. Chocolatey (`choco`) cannot run on the Linux VM. `install.ps1` is a Windows bootstrap and is not executed there. No secret environment variables are required.
 
 ## Contributing
 
