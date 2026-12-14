@@ -8,7 +8,8 @@ Describe 'Cloud agent environment' {
     It 'runs the Linux bootstrap from environment.json' {
         $path = Join-Path $script:RepoRoot '.cursor/environment.json'
         $cfg = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
-        $cfg.install | Should -Be 'bash .cursor/install.sh'
+        $expected = '[ ! -d ''/agent/repos/choco-installs'' ] || cd ''/agent/repos/choco-installs'' || exit $?; bash .cursor/install.sh'
+        $cfg.install | Should -Be $expected
         @($cfg.PSObject.Properties.Name) | Should -Be @('name', 'install')
     }
 
@@ -18,6 +19,8 @@ Describe 'Cloud agent environment' {
         $text | Should -Match 'set -euo pipefail'
         $text | Should -Match "optional tool 'choco'"
         $text | Should -Match 'Register-PSRepository -Default'
+        $text | Should -Match 'p7zip-full'
+        $text | Should -Match 'command -v 7z'
         $text | Should -Not -Match 'Register-PSRepository -Name PSGallery'
         $agents = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'AGENTS.md') -Raw
         $agents | Should -Match '\$ErrorActionPreference = "Stop"'

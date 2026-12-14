@@ -1,4 +1,4 @@
 {
   "name": "choco-installs",
-  "install": "bash .cursor/install.sh"
+  "install": "[ ! -d '/agent/repos/choco-installs' ] || cd '/agent/repos/choco-installs' || exit $?; bash .cursor/install.sh"
 }

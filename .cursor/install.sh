@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Linux bootstrap for Cursor Cloud Agents.
-# Installs PowerShell 7, PSScriptAnalyzer, and Pester so agents can parse-check
-# and lint this repo. Does not run install.ps1: Chocolatey cannot run here.
-# No CI workflow pins module versions, so this installs current
+# Installs PowerShell 7, PSScriptAnalyzer, Pester, and 7-Zip so agents can
+# parse-check and lint this repo and run the Linux test harness. The OpenSSH
+# tests exec the 7z binary. Does not run install.ps1: Chocolatey cannot run
+# here. No CI workflow pins module versions, so this installs current
 # PSScriptAnalyzer and Pester 5 or newer.
 
 set -euo pipefail
@@ -56,6 +57,20 @@ install_pwsh() {
   apt_get install -y powershell
   hash -r
   command -v pwsh >/dev/null 2>&1
+}
+
+install_7z() {
+  # CI installs p7zip-full before tests/*.Tests.ps1. The OpenSSH harness
+  # writes a python 7z.exe adapter that execs this binary.
+  if command -v 7z >/dev/null 2>&1; then
+    echo "7z already installed: $(command -v 7z)"
+    return 0
+  fi
+
+  apt_get update
+  apt_get install -y p7zip-full
+  hash -r
+  command -v 7z >/dev/null 2>&1
 }
 
 install_modules() {
@@ -158,6 +173,7 @@ verify_modules_visible() {
 }
 
 install_pwsh
+install_7z
 install_modules
 verify_modules_visible
 
