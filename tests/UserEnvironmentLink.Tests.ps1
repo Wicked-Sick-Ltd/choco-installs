@@ -14,7 +14,7 @@
 # install.ps1 do. Between steps, the logged-on user's medium integrity token
 # changes whatever it can still write.
 param(
-    [ValidateSet('all', 'retarget', 'recovery', 'plain', 'replant', 'direct', 'swap', 'killed', 'labelfail')]
+    [ValidateSet('all', 'retarget', 'recovery', 'plain', 'replant', 'direct', 'swap', 'killed', 'labelfail', 'nonstringcomspec')]
     [string]$Mode = 'all'
 )
 
@@ -29,7 +29,7 @@ $LegitComSpec = 'C:\Tools\tcc.exe'
 
 if ($Mode -eq 'all') {
     $failed = New-Object System.Collections.Generic.List[string]
-    foreach ($case in @('retarget', 'recovery', 'plain', 'replant', 'direct', 'swap', 'killed', 'labelfail')) {
+    foreach ($case in @('retarget', 'recovery', 'plain', 'replant', 'direct', 'swap', 'killed', 'labelfail', 'nonstringcomspec')) {
         & pwsh -NoProfile -File $PSCommandPath -Mode $case
         if ($LASTEXITCODE -ne 0) {
             $failed.Add($case) | Out-Null
@@ -57,6 +57,7 @@ public sealed class FakeRegNode
     public bool Inherits = true;
     public bool Deleted;
     public Dictionary<string, object> Values = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, int> ValueKinds = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
     public bool LockedHigh { get { return Label != null && Label.Contains("NW;;;HI"); } }
 }
@@ -88,8 +89,16 @@ public sealed class FakeRegHandle
     public object GetValue(string name, object defaultValue, object options) { return GetValue(name, defaultValue); }
     public void SetValue(string name, object value) { ThrowIfDeleted(); Node.Values[name] = value; }
     public void SetValue(string name, object value, object kind) { SetValue(name, value); }
-    public void DeleteValue(string name, bool throwOnMissing) { ThrowIfDeleted(); Node.Values.Remove(name); }
+    public void DeleteValue(string name, bool throwOnMissing) { ThrowIfDeleted(); Node.Values.Remove(name); Node.ValueKinds.Remove(name); }
     public string[] GetValueNames() { return new List<string>(Node.Values.Keys).ToArray(); }
+    public Microsoft.Win32.RegistryValueKind GetValueKind(string name)
+    {
+        ThrowIfDeleted();
+        if (!Node.Values.ContainsKey(name)) throw new System.IO.IOException("No value exists at the specified registry key.");
+        int kind;
+        if (Node.ValueKinds.TryGetValue(name, out kind)) return (Microsoft.Win32.RegistryValueKind)kind;
+        return Microsoft.Win32.RegistryValueKind.String;
+    }
     public FakeAccessControl GetAccessControl() { return new FakeAccessControl { Protected = !Node.Inherits }; }
     public void SetAccessControl(FakeAccessControl security) { ThrowIfDeleted(); Node.Inherits = !security.Protected; }
     public void Close() { }
@@ -507,6 +516,26 @@ try {
             $environment.Values['ComSpec'] = $LegitComSpec
             $null = Invoke-ComSpecGuards -DuringPackages { Invoke-LoggedOnUser -IgnoreLabel }
             Assert-RunKeyUntouched $run
+        }
+        'nonstringcomspec' {
+            # Non-string ComSpec values are inert for the user environment. The
+            # bootstrap must not cast them to REG_SZ and write them back.
+            $run = New-RunKey
+            $environment = [FakeRegistry]::AddKey('HKCU\Environment')
+            $environment.Values['ComSpec'] = 42
+            $environment.ValueKinds['ComSpec'] = [int][Microsoft.Win32.RegistryValueKind]::DWord
+            $null = Invoke-ComSpecGuards -DuringPackages { Invoke-LoggedOnUser }
+            Assert-RunKeyUntouched $run
+            $after = [FakeRegistry]::At('HKCU\Environment')
+            if (-not $after.Values.ContainsKey('ComSpec')) {
+                throw 'DWORD ComSpec was removed'
+            }
+            if ($after.Values['ComSpec'] -ne 42) {
+                throw 'DWORD ComSpec was changed'
+            }
+            if ($after.ValueKinds['ComSpec'] -ne [int][Microsoft.Win32.RegistryValueKind]::DWord) {
+                throw 'DWORD ComSpec was rewritten as another type'
+            }
         }
     }
 }

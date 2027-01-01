@@ -864,6 +864,14 @@ function Open-UserEnvironmentKey {
 
 function Get-UserComSpecValue {
     param($Key)
+    if ($Key.GetValueNames() -notcontains 'ComSpec') {
+        return $null
+    }
+    $kind = $Key.GetValueKind('ComSpec')
+    if ($kind -ne [Microsoft.Win32.RegistryValueKind]::String -and
+        $kind -ne [Microsoft.Win32.RegistryValueKind]::ExpandString) {
+        return $null
+    }
     $value = $Key.GetValue('ComSpec', $null)
     if ($null -eq $value) {
         return $null
