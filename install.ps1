@@ -730,6 +730,9 @@ $Script:HadUserComSpec = $false
 $Script:SavedUserComSpec = $null
 # The only route to HKCU\Environment while the script runs. See Open-UserEnvironmentKey.
 $Script:UserEnvironmentKey = $null
+$Script:UserEnvironmentKeyLabelled = $false
+# Also carried in the recovery file, so a later run gives the user access back
+# to a replacement key left behind by a killed run.
 $Script:ReplacedUserEnvironmentLink = $false
 $Script:ReplacedCommandProcessorLink = $false
 $Script:InstallRecoveryFailed = $false
@@ -828,37 +831,35 @@ function Restore-CommandProcessorAutoRunValues {
 # HKLM\...\Run. The key is bound once here without following a link, and every
 # later read and write of ComSpec goes through this handle, never the name.
 function Open-UserEnvironmentKey {
-    if ($null -ne $Script:UserEnvironmentKey) {
+    if ($null -ne $Script:UserEnvironmentKey -and $Script:UserEnvironmentKeyLabelled) {
         return $Script:UserEnvironmentKey
     }
     $relative = 'Environment'
-    # Set first so Resume-UserComSpec removes the label if a later step fails.
+    # Set first so Resume-UserComSpec cleans up if a later step fails.
     $Script:UserComSpecSuspended = $true
-    $key = [RegistryIntegrityLabel]::OpenNoFollow($relative)
-    if ([RegistryIntegrityLabel]::IsLink($key)) {
-        try {
-            [RegistryIntegrityLabel]::DeleteKey($key)
+    if ($null -eq $Script:UserEnvironmentKey) {
+        $key = [RegistryIntegrityLabel]::OpenNoFollow($relative)
+        if ([RegistryIntegrityLabel]::IsLink($key)) {
+            try {
+                [RegistryIntegrityLabel]::DeleteKey($key)
+            }
+            finally {
+                $key.Close()
+            }
+            # A SACL in the create call needs SeSecurityPrivilege, so the label is set below.
+            $key = [RegistryIntegrityLabel]::CreateNewNoFollow($relative, 'D:P(A;;KA;;;SY)(A;;KA;;;BA)')
+            $Script:ReplacedUserEnvironmentLink = $true
+            Write-Warning "Replaced the registry link at HKCU\$relative so the user ComSpec value cannot be read from or written to another key."
+            Write-Log "Replaced registry link: HKCU\$relative"
         }
-        finally {
-            $key.Close()
-        }
-        # A SACL in the create call needs SeSecurityPrivilege, so the label is set below.
-        $key = [RegistryIntegrityLabel]::CreateNewNoFollow($relative, 'D:P(A;;KA;;;SY)(A;;KA;;;BA)')
-        $Script:ReplacedUserEnvironmentLink = $true
-        Write-Warning "Replaced the registry link at HKCU\$relative so the user ComSpec value cannot be read from or written to another key."
-        Write-Log "Replaced registry link: HKCU\$relative"
+        # Kept even if labelling fails, so Resume-UserComSpec gives the user access back.
+        $Script:UserEnvironmentKey = $key
     }
-    try {
-        # Label the key before the value is read or cleared. A write in the gap
-        # between a delete and a later label would otherwise stick.
-        [RegistryIntegrityLabel]::Set($key, 'S:(ML;;NW;;;HI)')
-    }
-    catch {
-        $key.Close()
-        throw
-    }
-    $Script:UserEnvironmentKey = $key
-    return $key
+    # Label the key before the value is read or cleared. A write in the gap
+    # between a delete and a later label would otherwise stick.
+    [RegistryIntegrityLabel]::Set($Script:UserEnvironmentKey, 'S:(ML;;NW;;;HI)')
+    $Script:UserEnvironmentKeyLabelled = $true
+    return $Script:UserEnvironmentKey
 }
 
 function Get-UserComSpecValue {
@@ -952,6 +953,8 @@ function Resume-UserComSpec {
             Write-Log "Restored inherited permissions on HKCU\Environment."
         }
         catch {
+            # Keeps the recovery file, which records the replacement for the next run.
+            $Script:InstallRecoveryFailed = $true
             Write-Warning "Unable to restore inherited permissions on HKCU\Environment. Error: $($_.Exception.Message)"
             Write-Log "FAIL restore HKCU\Environment permissions: $($_.Exception.Message)"
         }
@@ -966,6 +969,7 @@ function Resume-UserComSpec {
         $key.Close()
     }
     $Script:UserEnvironmentKey = $null
+    $Script:UserEnvironmentKeyLabelled = $false
     $Script:ReplacedUserEnvironmentLink = $false
     $Script:UserComSpecSuspended = $false
     $Script:HadUserComSpec = $false
@@ -1493,6 +1497,7 @@ function Write-InstallRecoveryFile {
         autorun                = $autorun
         userComSpec            = $(if ($Script:HadUserComSpec) { $Script:SavedUserComSpec } else { $null })
         commandProcessorDacl   = $(if ([string]::IsNullOrWhiteSpace($Script:OriginalCommandProcessorDacl)) { 'inherit' } else { $Script:OriginalCommandProcessorDacl })
+        userEnvironmentReplaced = [bool]$Script:ReplacedUserEnvironmentLink
     }
     Initialize-InstallRecoveryDirectory
     $path = Get-InstallRecoveryPath
@@ -1558,6 +1563,10 @@ function Import-InstallRecoveryFile {
     $daclProperty = $data.PSObject.Properties['commandProcessorDacl']
     if ($null -ne $daclProperty -and -not [string]::IsNullOrWhiteSpace([string]$daclProperty.Value)) {
         $Script:OriginalCommandProcessorDacl = [string]$daclProperty.Value
+    }
+    $replacedProperty = $data.PSObject.Properties['userEnvironmentReplaced']
+    if ($null -ne $replacedProperty -and $replacedProperty.Value -eq $true) {
+        $Script:ReplacedUserEnvironmentLink = $true
     }
     $comSpecProperty = $data.PSObject.Properties['userComSpec']
     if ($null -ne $comSpecProperty -and -not [string]::IsNullOrEmpty([string]$comSpecProperty.Value)) {

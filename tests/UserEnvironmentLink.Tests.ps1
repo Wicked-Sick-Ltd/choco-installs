@@ -14,7 +14,7 @@
 # install.ps1 do. Between steps, the logged-on user's medium integrity token
 # changes whatever it can still write.
 param(
-    [ValidateSet('all', 'retarget', 'recovery', 'plain', 'replant', 'direct', 'swap')]
+    [ValidateSet('all', 'retarget', 'recovery', 'plain', 'replant', 'direct', 'swap', 'killed', 'labelfail')]
     [string]$Mode = 'all'
 )
 
@@ -29,7 +29,7 @@ $LegitComSpec = 'C:\Tools\tcc.exe'
 
 if ($Mode -eq 'all') {
     $failed = New-Object System.Collections.Generic.List[string]
-    foreach ($case in @('retarget', 'recovery', 'plain', 'replant', 'direct', 'swap')) {
+    foreach ($case in @('retarget', 'recovery', 'plain', 'replant', 'direct', 'swap', 'killed', 'labelfail')) {
         & pwsh -NoProfile -File $PSCommandPath -Mode $case
         if ($LASTEXITCODE -ne 0) {
             $failed.Add($case) | Out-Null
@@ -100,6 +100,7 @@ public static class FakeRegistry
 {
     public static Dictionary<string, FakeRegNode> Keys = new Dictionary<string, FakeRegNode>(StringComparer.OrdinalIgnoreCase);
     public static Action BeforeCreate;
+    public static bool FailLabel;
 
     public static FakeRegNode AddKey(string path)
     {
@@ -196,6 +197,7 @@ public static class RegistryIntegrityLabel
     {
         FakeRegNode node = NodeOf(key);
         if (node.Deleted) throw new InvalidOperationException("key deleted");
+        if (FakeRegistry.FailLabel && sddl != "S:") throw new InvalidOperationException("Access is denied.");
         node.Label = sddl == "S:" ? null : sddl;
     }
 
@@ -263,14 +265,18 @@ if (@($parseErrors).Count -gt 0) {
     throw "install.ps1 does not parse: $($parseErrors[0].Message)"
 }
 $definitions = New-Object System.Text.StringBuilder
+$scriptState = New-Object System.Text.StringBuilder
 foreach ($statement in $ast.EndBlock.Statements) {
-    $isFunction = $statement -is [System.Management.Automation.Language.FunctionDefinitionAst]
-    $isScriptState = $statement -is [System.Management.Automation.Language.AssignmentStatementAst] -and
-        $statement.Left.Extent.Text -like '$Script:*'
-    if ($isFunction -or $isScriptState) {
+    if ($statement -is [System.Management.Automation.Language.FunctionDefinitionAst]) {
         [void]$definitions.AppendLine($statement.Extent.Text)
     }
+    elseif ($statement -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+        $statement.Left.Extent.Text -like '$Script:*') {
+        [void]$scriptState.AppendLine($statement.Extent.Text)
+    }
 }
+# Re-running this is what a new process starts with after a killed run.
+$ScriptStateBlock = [scriptblock]::Create($scriptState.ToString())
 $text = $definitions.ToString().
     Replace('[System.Environment]::GetEnvironmentVariable(', '[FakeEnvironment]::GetEnvironmentVariable(').
     Replace('[System.Environment]::SetEnvironmentVariable(', '[FakeEnvironment]::SetEnvironmentVariable(').
@@ -281,10 +287,13 @@ $LogPath = ''
 $AutoRunKeyPaths = @()
 $OnWindows = $true
 . ([scriptblock]::Create($text))
+. $ScriptStateBlock
 
 $RecoveryPath = Join-Path ([System.IO.Path]::GetTempPath()) ("choco-env-link-{0}.json" -f [guid]::NewGuid().ToString('n'))
 function Get-InstallRecoveryPath { return $RecoveryPath }
 function Test-AdminOnlyAcl { param([string]$Path) return $true }
+function Initialize-InstallRecoveryDirectory { }
+function Protect-RecoveryFileAcl { param([string]$Path) }
 
 # The logged-on user's medium integrity token. It owns keys it created and can
 # change any of them that do not carry the High no-write-up label.
@@ -309,20 +318,26 @@ function Invoke-LoggedOnUser {
     return 'replaced'
 }
 
-# The order the main block of install.ps1 uses: import, suspend, clear, one
-# check per package, then Restore-InstallGuards.
+# The order the main block of install.ps1 uses: import, suspend, write the
+# recovery file, clear, one check per package, then the ComSpec part of
+# Restore-InstallGuards. -Killed stops the process after the package loop.
 function Invoke-ComSpecGuards {
-    param([scriptblock]$DuringPackages)
+    param(
+        [scriptblock]$DuringPackages,
+        [switch]$Killed
+    )
 
     $aborted = $null
     try {
         Import-InstallRecoveryFile
         Suspend-UserComSpec
+        Write-InstallRecoveryFile
         Clear-CapturedUserComSpec
     }
     catch {
         $aborted = $_.Exception.Message
         Resume-UserComSpec
+        Remove-InstallRecoveryFile
         return [pscustomobject]@{ Aborted = $aborted; Saved = $null; User = $null }
     }
     $saved = $Script:SavedUserComSpec
@@ -333,7 +348,12 @@ function Invoke-ComSpecGuards {
     catch {
         $aborted = $_.Exception.Message
     }
+    if ($Killed) {
+        . $ScriptStateBlock
+        return [pscustomobject]@{ Aborted = 'killed'; Saved = $saved; User = $user }
+    }
     Resume-UserComSpec
+    Remove-InstallRecoveryFile
     return [pscustomobject]@{ Aborted = $aborted; Saved = $saved; User = $user }
 }
 
@@ -445,6 +465,39 @@ try {
             [FakeRegistry]::AddLink('HKCU\Environment', $RunKey) | Out-Null
             $null = Invoke-ComSpecGuards -DuringPackages { Invoke-LoggedOnUser }
             Assert-RunKeyUntouched $run
+        }
+        'killed' {
+            # The run that replaced the link is killed. The next run gives the
+            # user their inherited access back.
+            $run = New-RunKey
+            [FakeRegistry]::AddLink('HKCU\Environment', 'HKCU\Software\Decoy') | Out-Null
+            $null = Invoke-ComSpecGuards -DuringPackages { Invoke-LoggedOnUser } -Killed
+            $environment = [FakeRegistry]::At('HKCU\Environment')
+            if ($environment.Inherits) {
+                throw 'the replacement key was not locked during the killed run'
+            }
+            $null = Invoke-ComSpecGuards -DuringPackages { Invoke-LoggedOnUser }
+            Assert-RunKeyUntouched $run
+            if (-not [FakeRegistry]::At('HKCU\Environment').Inherits) {
+                throw 'the replacement HKCU\Environment still denies the logged-on user after the next run'
+            }
+            if (Test-Path -LiteralPath $RecoveryPath) {
+                throw 'the recovery file was left after the next run finished'
+            }
+        }
+        'labelfail' {
+            # Labelling the replacement fails, so the run aborts.
+            $run = New-RunKey
+            [FakeRegistry]::AddLink('HKCU\Environment', 'HKCU\Software\Decoy') | Out-Null
+            [FakeRegistry]::FailLabel = $true
+            $result = Invoke-ComSpecGuards -DuringPackages { Invoke-LoggedOnUser }
+            Assert-RunKeyUntouched $run
+            if ($null -eq $result.Aborted) {
+                throw 'the run continued without the label on HKCU\Environment'
+            }
+            if (-not [FakeRegistry]::At('HKCU\Environment').Inherits) {
+                throw 'the replacement HKCU\Environment still denies the logged-on user after the aborted run'
+            }
         }
         'swap' {
             # Even if the labelled key were deleted and a link put in its place
