@@ -346,6 +346,80 @@ public static class RegistryIntegrityLabel
         public int InheritHandle;
     }
 
+    const int KEY_SET_VALUE = 0x0002;
+    const int READ_CONTROL = 0x00020000;
+    const int WRITE_DAC = 0x00040000;
+    const int WRITE_OWNER = 0x00080000;
+    // WRITE_OWNER sets the integrity label; WRITE_DAC gives inheritance back.
+    const int BOUND_KEY_ACCESS = KEY_QUERY_VALUE | KEY_SET_VALUE | DELETE | READ_CONTROL | WRITE_DAC | WRITE_OWNER;
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr SendMessageTimeout(IntPtr window, int message, IntPtr wParam, string lParam, int flags, int timeout, out IntPtr result);
+
+    // REG_OPTION_OPEN_LINK makes the create open a link key itself instead of its
+    // target, so the returned handle is the object at that name, never elsewhere.
+    public static RegistryKey OpenNoFollow(string subKey)
+    {
+        IntPtr handle;
+        int disposition;
+        int status = RegCreateKeyEx(new IntPtr(HKEY_CURRENT_USER), subKey, 0, null, REG_OPTION_OPEN_LINK, BOUND_KEY_ACCESS, IntPtr.Zero, out handle, out disposition);
+        if (status != 0) throw new Win32Exception(status);
+        return RegistryKey.FromHandle(new SafeRegistryHandle(handle, true));
+    }
+
+    public static bool IsLink(RegistryKey key)
+    {
+        return IsHandleSymbolicLink(key.Handle.DangerousGetHandle());
+    }
+
+    // Deletes the key object behind this handle, which is the link itself when
+    // the handle came from OpenNoFollow.
+    public static void DeleteKey(RegistryKey key)
+    {
+        int status = NtDeleteKey(key.Handle.DangerousGetHandle());
+        if (status != 0) throw new Win32Exception("Deleting the registry key failed with status 0x" + status.ToString("X8"));
+    }
+
+    // Fails if anything, including a new link, is already at that name.
+    public static RegistryKey CreateNewNoFollow(string subKey, string sddl)
+    {
+        IntPtr descriptor;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, out descriptor, IntPtr.Zero))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        try
+        {
+            SecurityAttributes attributes = new SecurityAttributes();
+            attributes.Length = Marshal.SizeOf(typeof(SecurityAttributes));
+            attributes.SecurityDescriptor = descriptor;
+            attributes.InheritHandle = 0;
+            IntPtr buffer = Marshal.AllocHGlobal(attributes.Length);
+            try
+            {
+                Marshal.StructureToPtr(attributes, buffer, false);
+                IntPtr handle;
+                int disposition;
+                int status = RegCreateKeyEx(new IntPtr(HKEY_CURRENT_USER), subKey, 0, null, REG_OPTION_OPEN_LINK, BOUND_KEY_ACCESS, buffer, out handle, out disposition);
+                if (status != 0) throw new Win32Exception(status);
+                RegistryKey key = RegistryKey.FromHandle(new SafeRegistryHandle(handle, true));
+                if (disposition != REG_CREATED_NEW_KEY || IsLink(key))
+                {
+                    key.Close();
+                    throw new InvalidOperationException("HKCU\\" + subKey + " already existed when recreating with a protected DACL.");
+                }
+                return key;
+            }
+            finally { Marshal.FreeHGlobal(buffer); }
+        }
+        finally { LocalFree(descriptor); }
+    }
+
+    // Environment.SetEnvironmentVariable sends this for the User target.
+    public static void BroadcastEnvironmentChange()
+    {
+        IntPtr result;
+        SendMessageTimeout(new IntPtr(0xffff), 0x001A, IntPtr.Zero, "Environment", 0x0002, 1000, out result);
+    }
+
     public static void Set(RegistryKey key, string sddl)
     {
         IntPtr descriptor;
@@ -654,6 +728,9 @@ $Script:SavedAutoRunValues = New-Object System.Collections.Generic.List[object]
 $Script:UserComSpecSuspended = $false
 $Script:HadUserComSpec = $false
 $Script:SavedUserComSpec = $null
+# The only route to HKCU\Environment while the script runs. See Open-UserEnvironmentKey.
+$Script:UserEnvironmentKey = $null
+$Script:ReplacedUserEnvironmentLink = $false
 $Script:ReplacedCommandProcessorLink = $false
 $Script:InstallRecoveryFailed = $false
 $Script:OriginalCommandProcessorDacl = $null
@@ -746,13 +823,56 @@ function Restore-CommandProcessorAutoRunValues {
     }
 }
 
-function Suspend-UserComSpec {
-    # Label the key before the value is read or cleared. A write in the gap
-    # between a delete and a later label would otherwise stick.
+# A lookup of HKCU\Environment by name follows a registry link, and the
+# logged-on user can create that link and retarget it at any time, including at
+# HKLM\...\Run. The key is bound once here without following a link, and every
+# later read and write of ComSpec goes through this handle, never the name.
+function Open-UserEnvironmentKey {
+    if ($null -ne $Script:UserEnvironmentKey) {
+        return $Script:UserEnvironmentKey
+    }
+    $relative = 'Environment'
+    # Set first so Resume-UserComSpec removes the label if a later step fails.
     $Script:UserComSpecSuspended = $true
-    [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment').Close()
-    Set-UserKeyIntegrityLabel -SubKey 'Environment' -Label 'S:(ML;;NW;;;HI)'
-    $current = [System.Environment]::GetEnvironmentVariable('ComSpec', 'User')
+    $key = [RegistryIntegrityLabel]::OpenNoFollow($relative)
+    if ([RegistryIntegrityLabel]::IsLink($key)) {
+        try {
+            [RegistryIntegrityLabel]::DeleteKey($key)
+        }
+        finally {
+            $key.Close()
+        }
+        # A SACL in the create call needs SeSecurityPrivilege, so the label is set below.
+        $key = [RegistryIntegrityLabel]::CreateNewNoFollow($relative, 'D:P(A;;KA;;;SY)(A;;KA;;;BA)')
+        $Script:ReplacedUserEnvironmentLink = $true
+        Write-Warning "Replaced the registry link at HKCU\$relative so the user ComSpec value cannot be read from or written to another key."
+        Write-Log "Replaced registry link: HKCU\$relative"
+    }
+    try {
+        # Label the key before the value is read or cleared. A write in the gap
+        # between a delete and a later label would otherwise stick.
+        [RegistryIntegrityLabel]::Set($key, 'S:(ML;;NW;;;HI)')
+    }
+    catch {
+        $key.Close()
+        throw
+    }
+    $Script:UserEnvironmentKey = $key
+    return $key
+}
+
+function Get-UserComSpecValue {
+    param($Key)
+    $value = $Key.GetValue('ComSpec', $null)
+    if ($null -eq $value) {
+        return $null
+    }
+    return [string]$value
+}
+
+function Suspend-UserComSpec {
+    $key = Open-UserEnvironmentKey
+    $current = Get-UserComSpecValue -Key $key
     if (-not [string]::IsNullOrEmpty($current)) {
         $Script:SavedUserComSpec = $current
         $Script:HadUserComSpec = $true
@@ -763,22 +883,25 @@ function Clear-CapturedUserComSpec {
     if (-not $Script:HadUserComSpec) {
         return
     }
-    [System.Environment]::SetEnvironmentVariable('ComSpec', $null, 'User')
+    $key = Open-UserEnvironmentKey
+    $key.DeleteValue('ComSpec', $false)
+    [RegistryIntegrityLabel]::BroadcastEnvironmentChange()
     Write-Warning "Temporarily removing the user ComSpec value so package installs cannot be redirected. It will be restored when this script ends."
     Write-Log "Temporarily removed the user ComSpec value; it will be restored when the script ends."
-    $remaining = [System.Environment]::GetEnvironmentVariable('ComSpec', 'User')
+    $remaining = Get-UserComSpecValue -Key $key
     if (-not [string]::IsNullOrEmpty($remaining)) {
         throw "User ComSpec is set and could not be cleared."
     }
 }
 
 function Assert-UserComSpecStillClear {
-    $current = [System.Environment]::GetEnvironmentVariable('ComSpec', 'User')
+    $key = Open-UserEnvironmentKey
+    $current = Get-UserComSpecValue -Key $key
     if ([string]::IsNullOrEmpty($current)) {
         return
     }
-    [System.Environment]::SetEnvironmentVariable('ComSpec', $null, 'User')
-    $current = [System.Environment]::GetEnvironmentVariable('ComSpec', 'User')
+    $key.DeleteValue('ComSpec', $false)
+    $current = Get-UserComSpecValue -Key $key
     if (-not [string]::IsNullOrEmpty($current)) {
         throw "User ComSpec is set and could not be cleared."
     }
@@ -795,16 +918,22 @@ function Resume-UserComSpec {
         $Script:SavedUserComSpec = $null
         return
     }
-    try {
-        Set-UserKeyIntegrityLabel -SubKey 'Environment' -Label 'S:'
-    }
-    catch {
-        Write-Warning "Unable to remove the integrity label from HKCU\Environment. Error: $($_.Exception.Message)"
-        Write-Log "FAIL remove integrity label: HKCU\Environment"
+    $key = $Script:UserEnvironmentKey
+    if ($null -ne $key) {
+        try {
+            [RegistryIntegrityLabel]::Set($key, 'S:')
+        }
+        catch {
+            Write-Warning "Unable to remove the integrity label from HKCU\Environment. Error: $($_.Exception.Message)"
+            Write-Log "FAIL remove integrity label: HKCU\Environment"
+        }
     }
     if ($Script:HadUserComSpec) {
         try {
-            [System.Environment]::SetEnvironmentVariable('ComSpec', $Script:SavedUserComSpec, 'User')
+            if ($null -eq $key) {
+                throw "HKCU\Environment was not opened."
+            }
+            $key.SetValue('ComSpec', [string]$Script:SavedUserComSpec)
             Write-Log "Restored the user ComSpec value."
         }
         catch {
@@ -813,6 +942,31 @@ function Resume-UserComSpec {
             Write-Log "FAIL restore user ComSpec: $($_.Exception.Message). Previous value: $($Script:SavedUserComSpec)"
         }
     }
+    if ($null -ne $key -and $Script:ReplacedUserEnvironmentLink) {
+        # The replacement was created for SYSTEM and Administrators only. Inherit
+        # from HKCU again so the user can edit their own variables.
+        try {
+            $security = $key.GetAccessControl()
+            $security.SetAccessRuleProtection($false, $false)
+            $key.SetAccessControl($security)
+            Write-Log "Restored inherited permissions on HKCU\Environment."
+        }
+        catch {
+            Write-Warning "Unable to restore inherited permissions on HKCU\Environment. Error: $($_.Exception.Message)"
+            Write-Log "FAIL restore HKCU\Environment permissions: $($_.Exception.Message)"
+        }
+    }
+    if ($null -ne $key) {
+        try {
+            [RegistryIntegrityLabel]::BroadcastEnvironmentChange()
+        }
+        catch {
+            Write-Log "WARN could not announce the environment change: $($_.Exception.Message)"
+        }
+        $key.Close()
+    }
+    $Script:UserEnvironmentKey = $null
+    $Script:ReplacedUserEnvironmentLink = $false
     $Script:UserComSpecSuspended = $false
     $Script:HadUserComSpec = $false
     $Script:SavedUserComSpec = $null
@@ -1408,7 +1562,14 @@ function Import-InstallRecoveryFile {
     $comSpecProperty = $data.PSObject.Properties['userComSpec']
     if ($null -ne $comSpecProperty -and -not [string]::IsNullOrEmpty([string]$comSpecProperty.Value)) {
         try {
-            [System.Environment]::SetEnvironmentVariable('ComSpec', [string]$comSpecProperty.Value, 'User')
+            if ($OnWindows) {
+                $environmentKey = Open-UserEnvironmentKey
+                $environmentKey.SetValue('ComSpec', [string]$comSpecProperty.Value)
+                [RegistryIntegrityLabel]::BroadcastEnvironmentChange()
+            }
+            else {
+                [System.Environment]::SetEnvironmentVariable('ComSpec', [string]$comSpecProperty.Value, 'User')
+            }
             Write-Log "Restored the user ComSpec value from the previous install."
         }
         catch {
